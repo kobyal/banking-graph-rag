@@ -136,12 +136,23 @@ if question:
     st.session_state.messages.append(user_msg)
     render_message(user_msg)
 
+    # Send PRIOR turns as chat_history so the backend can resolve pronouns /
+    # continuations across turns. We just appended user_msg, so [:-1] excludes
+    # it. Filter out errors so they don't pollute LLM context.
+    history_to_send = [
+        {"role": m["role"], "content": m["content"]}
+        for m in st.session_state.messages[:-1]
+        if m.get("role") in ("user", "assistant")
+        and m.get("content")
+        and not m.get("content", "").startswith("Backend error:")
+    ]
+
     with st.chat_message("assistant"):
         with st.spinner("Asking the graph..."):
             try:
                 resp = requests.post(
                     f"{BACKEND_URL}/ask",
-                    json={"question": question},
+                    json={"question": question, "chat_history": history_to_send},
                     timeout=REQUEST_TIMEOUT_SEC,
                 )
                 resp.raise_for_status()

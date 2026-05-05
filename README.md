@@ -118,6 +118,8 @@ Implemented with LangChain's `GraphCypherQAChain`. The schema is introspected on
 
 The response includes the generated Cypher and the raw rows alongside the answer. Any answer can be verified by pasting `cypher_copy_paste` into Neo4j Browser and checking the same rows come back.
 
+The cypher_prompt restricts generation to the banking schema and emits a sentinel for off-topic questions; a regex at the driver layer rejects any Cypher containing write keywords as a defense-in-depth read-only guardrail. `/ask` accepts an optional `chat_history` so pronoun references like *"how many transactions did she send?"* resolve across turns.
+
 When the LLM decides a question is unanswerable from the schema, `GraphCypherQAChain` sometimes returns prose in the Cypher slot and the executor throws a syntax error. `rag.answer()` catches that and returns a friendly fallback. The system never fabricates data — it answers from rows or explicitly says it can't.
 
 ---
@@ -151,8 +153,7 @@ RETURN DISTINCT recipient.name
 
 - **Exact name matching.** The LLM-generated Cypher does exact string matching on `Customer.name`. Asking *"tell me about allison"* when the customer is `Allison Hill` returns 0 rows. The system says it doesn't know rather than hallucinating, but the UX is brittle.
 - **Schema-bound.** Questions outside the four entities are gracefully refused.
-- **No conversation memory.** Each `/ask` is independent.
-- **Demo-grade hardening.** Broad `try/except`, plaintext credentials in `docker-compose.yml`, `allow_dangerous_requests=True` on the chain. Production would narrow exception handling, move secrets to a secret manager, and lock the Neo4j role to read-only.
+- **Demo-grade hardening.** Broad `try/except`, plaintext credentials in `docker-compose.yml`. Production would narrow exception handling, move secrets to a secret manager, and lock the Neo4j user to a read-only role for defense in depth.
 
 ### Proposed enhancement: hybrid retrieval
 

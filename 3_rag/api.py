@@ -41,6 +41,13 @@ class AskRequest(BaseModel):
         description="Natural-language question over the banking graph.",
         examples=["Who has the most accounts?"],
     )
+    chat_history: list[dict] = Field(
+        default_factory=list,
+        description=(
+            "Optional list of prior turns ({role, content}) for multi-turn "
+            "context. The most recent few turns are prepended to the question."
+        ),
+    )
 
 
 class AskResponse(BaseModel):
@@ -83,13 +90,16 @@ def healthz() -> dict:
 @app.post("/ask", response_model=AskResponse)
 def ask(req: AskRequest) -> AskResponse:
     try:
-        out = rag.answer(app.state.chain, req.question)
+        # Wrap the question with recent history so the LLM can resolve
+        # pronouns / continuations ("how many transactions did SHE send?").
+        formatted = rag.with_history(req.question, req.chat_history)
+        out = rag.answer(app.state.chain, formatted)
     except Exception as e:
         # In prod we'd lock down the message; in the demo, surfacing the
         # underlying error (bad Cypher, Neo4j down, rate limit) is more useful.
         raise HTTPException(status_code=500, detail=str(e))
     return AskResponse(
-        question=out.question,
+        question=req.question,   # return the user's original, not the wrapped form
         answer=out.answer,
         cypher=out.cypher,
         cypher_copy_paste=out.cypher_copy_paste,
