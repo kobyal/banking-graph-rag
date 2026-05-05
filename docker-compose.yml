@@ -1,0 +1,35 @@
+# Single Neo4j 5 container for the Graph RAG demo.
+#
+# Start:    docker compose up -d
+# Stop:     docker compose down
+# Wipe DB:  docker compose down -v   (removes the volume)
+#
+# Web UI:   http://localhost:7474   (login: neo4j / koby1234)
+# Bolt:     bolt://localhost:7687   (used by load_to_neo4j.py)
+
+services:
+  neo4j:
+    image: neo4j:5
+    container_name: koby-neo4j
+    ports:
+      - "7474:7474"   # browser / HTTP
+      - "7687:7687"   # bolt protocol (Python driver)
+    environment:
+      # Format is user/password. Change for anything beyond local demo.
+      NEO4J_AUTH: neo4j/koby1234
+      # APOC = Awesome Procedures On Cypher. Standard Neo4j plugin that
+      # langchain-neo4j needs for schema introspection (apoc.meta.data,
+      # apoc.schema.nodes). Auto-downloads on container start.
+      NEO4J_PLUGINS: '["apoc"]'
+    volumes:
+      - koby_neo4j_data:/data
+    healthcheck:
+      # Neo4j logs "Started" before bolt is actually accepting connections,
+      # so we probe with a real query.
+      test: ["CMD-SHELL", "cypher-shell -u neo4j -p koby1234 'RETURN 1' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+volumes:
+  koby_neo4j_data:

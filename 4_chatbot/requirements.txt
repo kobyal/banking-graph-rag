@@ -1,0 +1,6 @@
+# Step 4 — Streamlit chatbot UI
+# Run: streamlit run 4_chatbot/chatbot.py
+
+streamlit>=1.40
+requests>=2.32
+python-dotenv>=1.0
