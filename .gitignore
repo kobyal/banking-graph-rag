@@ -24,3 +24,6 @@ env/
 
 # Private study notes — not for the repo
 private/
+
+# Claude Code local config (skills, etc.)
+.claude/
