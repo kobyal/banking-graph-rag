@@ -106,6 +106,45 @@ CYPHER_GEN_PROMPT = PromptTemplate(
 
 
 # =============================================================================
+# QA PROMPT — synthesize rows into a natural-language answer
+# =============================================================================
+# LangChain's stock CYPHER_QA_PROMPT is too conservative: when row columns
+# don't literally contain the question's named entity (e.g. asking "Who did X
+# send money to?" returns rows of *recipients* — X is implicit in the filter),
+# the model defaults to "I don't know." This override tells it explicitly that
+# the question's filters have already been applied in the Cypher, so the rows
+# ARE the literal answer — no second-guessing.
+
+CYPHER_QA_TEMPLATE = """You are answering a question about a banking graph.
+
+The rows below are the result of a Cypher query that was generated specifically
+to answer the question. The question's filter conditions (named entities, date
+ranges, thresholds) have ALREADY been applied inside the query — so every row
+in the result is, by construction, part of the answer.
+
+Rules:
+- Treat the rows as the literal data needed to answer the question.
+- Do NOT respond with "I don't know" or "the information does not contain..."
+  when rows are present. Rows present = answer present.
+- If the rows are empty, then say you don't have data for that question.
+- Combine the rows into a concise, friendly natural-language reply.
+- Do not mention Cypher, queries, schemas, or rows in your answer — speak as
+  if you knew the answer directly.
+
+Question: {question}
+
+Rows from the database:
+{context}
+
+Helpful answer:"""
+
+CYPHER_QA_PROMPT = PromptTemplate(
+    input_variables=["context", "question"],
+    template=CYPHER_QA_TEMPLATE,
+)
+
+
+# =============================================================================
 # MULTI-TURN — prepend recent history so pronouns / continuations resolve
 # =============================================================================
 
@@ -201,6 +240,7 @@ def build_chain() -> GraphCypherQAChain:
         llm=llm,
         graph=graph,
         cypher_prompt=CYPHER_GEN_PROMPT,
+        qa_prompt=CYPHER_QA_PROMPT,
         verbose=True,
         return_intermediate_steps=True,
         allow_dangerous_requests=True,
