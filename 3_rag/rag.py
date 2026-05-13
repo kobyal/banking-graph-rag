@@ -28,6 +28,7 @@ from dotenv import load_dotenv
 from langchain_anthropic import ChatAnthropic
 from langchain_core.prompts import PromptTemplate
 from langchain_neo4j import GraphCypherQAChain, Neo4jGraph
+from neo4j.time import Date, DateTime, Duration, Time
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(PROJECT_ROOT / ".env", override=True)
@@ -154,6 +155,21 @@ def _to_copy_paste(cypher: str) -> str:
     return one_line.replace('"', "'")
 
 
+# Neo4j temporal types (DateTime, Date, Time, Duration) are not JSON-serializable
+# by Pydantic, so they'd crash response serialization in the FastAPI layer with
+# an unhandled exception (Starlette 500 plain-text). Convert to ISO strings here,
+# at the boundary where the chain hands rows back, so the rest of the stack only
+# sees primitives.
+def _jsonable(value):
+    if isinstance(value, (DateTime, Date, Time, Duration)):
+        return value.iso_format()
+    if isinstance(value, dict):
+        return {k: _jsonable(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_jsonable(v) for v in value]
+    return value
+
+
 # =============================================================================
 # CHAIN BUILDER — called once at FastAPI startup, reused per request
 # =============================================================================
@@ -241,7 +257,7 @@ def answer(chain: GraphCypherQAChain, question: str) -> RagAnswer:
         if "query" in step:
             cypher = step["query"]
         if "context" in step:
-            results = list(step["context"])
+            results = [_jsonable(row) for row in step["context"]]
 
     return RagAnswer(
         question=question,
