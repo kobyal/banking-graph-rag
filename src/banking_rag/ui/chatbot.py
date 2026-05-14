@@ -1,46 +1,45 @@
-"""
-chatbot.py
-==========
-Streamlit chatbot UI for the Banking Graph RAG.
+"""Streamlit chatbot UI — talks ONLY to the FastAPI backend over HTTP.
 
-ARCHITECTURE
-------------
-  This UI process talks ONLY to the Step 3 FastAPI backend over HTTP.
-  Streamlit knows nothing about Neo4j, LangChain, or Anthropic. The same
-  backend can later serve a different UI (React, Slack, CLI) without changes.
+Run:
+    streamlit run src/banking_rag/ui/chatbot.py
 
-WHY STREAMLIT (vs raw HTML / React / Gradio):
-  - Pure Python, ~100 lines for a real chat UI.
-  - st.chat_message + st.chat_input give chat-shaped components for free.
-  - st.session_state preserves conversation history across reruns.
-  - Built-in expanders work well for the "Show generated Cypher" panel.
-
-RUN
----
-  pip install -r 4_chatbot/requirements.txt
-  streamlit run 4_chatbot/chatbot.py
-
-  Backend must be running at $RAG_BACKEND_URL (default http://localhost:8000).
+Streamlit knows nothing about Neo4j, LangChain, or Anthropic. It POSTs to
+``/ask`` and renders the JSON response. Auth: auto-mints a short-lived JWT
+using the shared ``JWT_SECRET`` so demos work end-to-end.
 """
 
 from __future__ import annotations
 
-import os
-from pathlib import Path
-
 import requests
 import streamlit as st
-from dotenv import load_dotenv
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-load_dotenv(PROJECT_ROOT / ".env", override=True)
+from banking_rag.api.auth import mint_token
+from banking_rag.config import get_settings
 
-BACKEND_URL = os.getenv("RAG_BACKEND_URL", "http://localhost:8000")
+settings = get_settings()
+BACKEND_URL = settings.api_backend_url
 REQUEST_TIMEOUT_SEC = 60
 
 
 # =============================================================================
-# PAGE CONFIG — runs once per browser tab
+# AUTH HELPER — mint a token at startup so every /ask is authenticated
+# =============================================================================
+
+def _build_auth_header() -> dict:
+    """Mint a JWT signed with the shared secret. Empty dict if it fails."""
+    try:
+        token = mint_token(subject="streamlit-demo", ttl_seconds=3600)
+        return {"Authorization": f"Bearer {token}"}
+    except Exception as e:    # noqa: BLE001 — Streamlit demo, surface the error
+        st.warning(f"Could not mint JWT: {e}. /ask calls will likely 401.")
+        return {}
+
+
+AUTH_HEADERS = _build_auth_header()
+
+
+# =============================================================================
+# PAGE CONFIG
 # =============================================================================
 
 st.set_page_config(
@@ -52,7 +51,7 @@ st.set_page_config(
 
 
 # =============================================================================
-# SIDEBAR — example questions + backend health check
+# SIDEBAR — example questions + health check + clear
 # =============================================================================
 
 EXAMPLES = [
@@ -61,7 +60,7 @@ EXAMPLES = [
     "What are the 5 largest completed transactions?",
     "Who did Jesse Flowers send money to?",
     "How many accounts are at the Tel Aviv branch?",
-    "What is the home address of Jesse Flowers?",  # deliberate out-of-schema
+    "What is the home address of Jesse Flowers?",   # deliberate out-of-schema
 ]
 
 with st.sidebar:
@@ -113,20 +112,16 @@ def render_message(msg: dict) -> None:
                     "http://localhost:7474 — it returns the same rows."
                 )
         if msg.get("results"):
-            with st.expander(
-                f"Show graph results ({len(msg['results'])} rows)"
-            ):
+            with st.expander(f"Show graph results ({len(msg['results'])} rows)"):
                 st.dataframe(msg["results"], use_container_width=True)
 
 
-# Replay conversation history (Streamlit re-runs the script on every interaction;
-# this loop ensures past turns stay visible).
+# History replay (Streamlit re-runs the script per interaction).
 for msg in st.session_state.messages:
     render_message(msg)
 
 
-# Either the user clicked a sidebar example (→ pending_question) or typed in
-# the chat box. Whichever fires, the rest of the flow is identical.
+# Either a sidebar example was clicked (pending_question), or the user typed.
 question = st.session_state.pop("pending_question", None) or st.chat_input(
     "Ask a question..."
 )
@@ -136,9 +131,7 @@ if question:
     st.session_state.messages.append(user_msg)
     render_message(user_msg)
 
-    # Send PRIOR turns as chat_history so the backend can resolve pronouns /
-    # continuations across turns. We just appended user_msg, so [:-1] excludes
-    # it. Filter out errors so they don't pollute LLM context.
+    # Filter out empty + prior backend errors so junk doesn't leak into LLM context.
     history_to_send = [
         {"role": m["role"], "content": m["content"]}
         for m in st.session_state.messages[:-1]
@@ -153,6 +146,7 @@ if question:
                 resp = requests.post(
                     f"{BACKEND_URL}/ask",
                     json={"question": question, "chat_history": history_to_send},
+                    headers=AUTH_HEADERS,
                     timeout=REQUEST_TIMEOUT_SEC,
                 )
                 resp.raise_for_status()
@@ -160,19 +154,15 @@ if question:
             except requests.exceptions.RequestException as e:
                 err = f"Backend error: {e}"
                 st.error(err)
-                st.session_state.messages.append(
-                    {"role": "assistant", "content": err}
-                )
+                st.session_state.messages.append({"role": "assistant", "content": err})
                 st.stop()
 
         assistant_msg = {
-            "role": "assistant",
+            "role":    "assistant",
             "content": data["answer"],
-            "cypher": data.get("cypher_copy_paste", ""),
+            "cypher":  data.get("cypher_copy_paste", ""),
             "results": data.get("results", []),
         }
-        # Render now (so the spinner-wrapped st.chat_message context shows it)
-        # AND save to history so it persists across the next rerun.
         st.markdown(assistant_msg["content"])
         if assistant_msg["cypher"]:
             with st.expander("Show generated Cypher"):
@@ -182,10 +172,6 @@ if question:
                     "http://localhost:7474 — it returns the same rows."
                 )
         if assistant_msg["results"]:
-            with st.expander(
-                f"Show graph results ({len(assistant_msg['results'])} rows)"
-            ):
-                st.dataframe(
-                    assistant_msg["results"], use_container_width=True
-                )
+            with st.expander(f"Show graph results ({len(assistant_msg['results'])} rows)"):
+                st.dataframe(assistant_msg["results"], use_container_width=True)
         st.session_state.messages.append(assistant_msg)
