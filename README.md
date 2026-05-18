@@ -1,186 +1,212 @@
 # Banking Graph RAG
 
-Ask questions in plain English about a banking dataset. The system translates
-each question to **Cypher**, runs it on **Neo4j**, and answers grounded in the
-returned rows. Every answer comes with the generated Cypher so the user (or an
-auditor) can re-run it and verify independently.
+Ask questions in plain English about a synthetic banking dataset. The system translates each question to Cypher, runs it on Neo4j, and answers grounded in the returned rows.
 
-All data is synthetic — names from [Faker](https://faker.readthedocs.io/), no
-real customers, no real transactions.
+All data is synthetic — names from [Faker](https://faker.readthedocs.io/), no real customers or transactions.
 
 ---
 
 ## Architecture
 
 ```
-┌──────────────┐    HTTP     ┌────────────────────────┐
-│  Streamlit   │ ──────────► │  FastAPI backend       │
-│  chatbot     │  + JWT      │  /healthz · /ask       │
-│  (port 8501) │             │  JSON logs · JWT auth  │
-└──────────────┘             │  (port 8000)           │
-                             └─────────┬──────────────┘
-                                       │
-                       ┌───────────────┴───────────────┐
-                       ▼                               ▼
-              ┌────────────────┐              ┌────────────────┐
-              │  Neo4j 5       │              │  Anthropic     │
-              │  + APOC        │              │  Claude        │
-              │  Bolt :7687    │              │  /v1/messages  │
-              └────────────────┘              └────────────────┘
+┌─────────────┐    HTTP     ┌──────────────────────┐
+│  Streamlit  │ ──────────► │  FastAPI backend     │
+│  chatbot    │             │  /ask endpoint       │
+│  (port 8501)│             │  (port 8000)         │
+└─────────────┘             └──────┬───────────────┘
+                                   │
+                ┌──────────────────┴──────────────────┐
+                ▼                                     ▼
+        ┌──────────────┐                    ┌────────────────┐
+        │  Neo4j 5     │                    │  Anthropic     │
+        │  + APOC      │                    │  Claude        │
+        │  (port 7687) │                    │  (HTTPS)       │
+        └──────────────┘                    └────────────────┘
 ```
 
-Per `/ask` request: **2 LLM calls bracket 1 DB call.**
-
-- **LLM #1** — generates Cypher from the question + live schema.
-- **Bolt** — Neo4j executes the Cypher, returns row dicts.
-- **LLM #2** — synthesizes a natural-language answer from the rows.
-
-Two guardrails make it strictly read-only:
-
-1. **Prompt-level** — `CYPHER_GEN_PROMPT` forbids write keywords; refuses
-   off-topic questions with the `OUT_OF_SCOPE` sentinel.
-2. **Driver-level** — `ReadOnlyNeo4jGraph` is a `Neo4jGraph` subclass that
-   regex-rejects any write keyword *before* it reaches Neo4j.
+Each `/ask` is two LLM calls (Cypher generation, then answer synthesis) wrapped around one Neo4j query.
 
 ---
 
-## Project layout
+## Run
+
+Prereqs: Python 3.11+, Docker, an Anthropic API key.
+
+```bash
+python3 -m venv .venv && source .venv/bin/activate
+
+pip install -r 1_generate_data/requirements.txt \
+            -r 2_load_to_neo4j/requirements.txt \
+            -r 3_rag/requirements.txt \
+            -r 4_chatbot/requirements.txt
+
+echo 'ANTHROPIC_API_KEY=sk-ant-...' > .env
+
+python 1_generate_data/generate_data.py
+docker compose up -d                      # wait for "healthy" via: docker compose ps
+python 2_load_to_neo4j/load_to_neo4j.py
+
+cd 3_rag && uvicorn api:app --reload --port 8000   # terminal 1
+streamlit run 4_chatbot/chatbot.py                  # terminal 2
+```
+
+| URL                         | What                                          |
+|-----------------------------|-----------------------------------------------|
+| http://localhost:8501       | Streamlit chatbot                             |
+| http://localhost:8000/docs  | Backend Swagger UI                            |
+| http://localhost:7474       | Neo4j Browser (`neo4j` / `koby1234`)          |
+
+---
+
+## Dataset
+
+200 customers, 5 branches, ~330 accounts, 3,000 transactions over the last year. Generated from a fixed seed (default `42`); same seed reproduces the same data. Output: 4 CSVs in `data/`.
+
+Distributions chosen to look less artificial:
+
+- Transaction amounts are log-normal (median ~55, long tail to a few thousand).
+- Timestamps biased to weekday business hours; Saturdays skipped.
+- Currency mix 85% ILS / 10% USD / 5% EUR.
+- Account types 60% checking / 30% savings / 10% credit.
+
+CLI flags: `--seed`, `--customers`, `--transactions`, `--branches`, `--accounts-min`, `--accounts-max`.
+
+---
+
+## Graph schema
+
+```
+              (:Branch)
+                 ▲
+                 │ AT_BRANCH
+                 │
+(:Customer) ── OWNS ─▶ (:Account)
+                          │
+                  SENT    │
+                          ▼
+                   (:Transaction) ── TO ─▶ (:Account)
+```
+
+| Node          | Key             | Properties                                                    |
+|---------------|-----------------|---------------------------------------------------------------|
+| `Branch`      | `branch_id`     | `name`, `city`                                                |
+| `Customer`    | `customer_id`   | `name`, `dob`, `occupation`, `registered_at`                  |
+| `Account`     | `account_id`    | `type`, `currency`, `balance`, `opened_at`                    |
+| `Transaction` | `transaction_id`| `amount`, `currency`, `timestamp`, `channel`, `status`        |
+
+`Transaction` is a **node, not an edge** — it carries enough properties (amount, timestamp, channel, status) that questions are asked *about transactions* directly. Promoting it to a node makes those queries clean.
+
+Each ID has a uniqueness constraint, which doubles as an index — `MERGE` on IDs is O(log n).
+
+---
+
+## RAG approach
+
+```
+NL question
+    │
+    ▼   LLM call #1: schema + question → Cypher
+    ▼
+Run the Cypher on Neo4j
+    │
+    ▼   LLM call #2: question + Cypher + rows → NL answer
+    ▼
+JSON: { question, answer, cypher, cypher_copy_paste, results }
+```
+
+Implemented with LangChain's `GraphCypherQAChain`. The schema is introspected once at FastAPI startup (via `apoc.meta.data` — that's why APOC is in `docker-compose.yml`) and reused. `temperature=0` makes Cypher generation deterministic.
+
+The response includes the generated Cypher and the raw rows alongside the answer. Any answer can be verified by pasting `cypher_copy_paste` into Neo4j Browser and checking the same rows come back.
+
+The cypher_prompt restricts generation to the banking schema and emits a sentinel for off-topic questions; a regex at the driver layer rejects any Cypher containing write keywords as a defense-in-depth read-only guardrail. `/ask` accepts an optional `chat_history` so pronoun references like *"how many transactions did she send?"* resolve across turns.
+
+When the LLM decides a question is unanswerable from the schema, `GraphCypherQAChain` sometimes returns prose in the Cypher slot and the executor throws a syntax error. `rag.answer()` catches that and returns a friendly fallback. The system never fabricates data — it answers from rows or explicitly says it can't.
+
+---
+
+## Example questions
+
+Verified end-to-end on default-seed data.
+
+**Simple count.** *"How many customers do we have?"*
+```cypher
+MATCH (c:Customer) RETURN count(c) AS customer_count
+```
+→ *"We have 200 customers."*
+
+**Multi-hop traversal.** *"Who did Jesse Flowers send money to?"*
+```cypher
+MATCH (c:Customer {name: 'Jesse Flowers'})-[:OWNS]->(:Account)
+      -[:SENT]->(:Transaction)-[:TO]->(:Account)
+      <-[:OWNS]-(recipient:Customer)
+RETURN DISTINCT recipient.name
+```
+→ Lists 9 distinct recipients. The 5-node, 4-hop pattern is the kind of structural query a graph DB handles natively.
+
+**Top-N + filter.** *"5 largest completed transactions, with sender and receiver?"* — joins customers on both ends of the transaction, filters on `status = 'completed'`, orders by amount.
+
+**Out-of-schema.** *"What is the home address of Jesse Flowers?"* — no address property exists. The system answers: *"I couldn't answer that. The question may be outside the available schema, which only contains Branch, Customer, Account, and Transaction. Try rephrasing or asking about data the graph actually contains."* No Cypher, no fabricated answer.
+
+---
+
+## Limitations
+
+- **Exact name matching.** The LLM-generated Cypher does exact string matching on `Customer.name`. Asking *"tell me about allison"* when the customer is `Allison Hill` returns 0 rows. The system says it doesn't know rather than hallucinating, but the UX is brittle.
+- **Schema-bound.** Questions outside the four entities are gracefully refused.
+- **Demo-grade hardening.** Broad `try/except`, plaintext credentials in `docker-compose.yml`. Production would narrow exception handling, move secrets to a secret manager, and lock the Neo4j user to a read-only role for defense in depth.
+
+### Proposed enhancement: hybrid retrieval
+
+Fix the exact-name limitation with vector similarity for entity resolution, keeping Cypher for the structural traversal:
+
+1. Embed each `Customer.name` once (e.g. `sentence-transformers/all-MiniLM-L6-v2`, free + local) and store as a property. Neo4j 5+ has native vector indexes — no separate vector DB needed.
+2. At query time, embed the user's question (or extract the name span first) and do a top-K vector search to resolve the closest customer to a `customer_id`.
+3. Generate Cypher using the resolved ID — *"Allison"* → `customer_id='CU00001'` before the prompt sees it. The graph traversal is unchanged.
+
+Pure vector RAG can't do multi-hop. Pure Cypher can't do fuzzy entity resolution. Hybrid handles both.
+
+---
+
+## Stop / reset
+
+```bash
+# Stop everything (Ctrl+C in each terminal also works)
+lsof -ti :8000,:8501 | xargs kill 2>/dev/null
+docker compose down                          # Neo4j; volume preserved
+
+# Hard reset
+docker compose down -v && rm -rf data/       # then re-run from "Run" above
+```
+
+---
+
+## Configuration
+
+Defaults match `docker-compose.yml`. Override in `.env` or shell.
+
+| Var                 | Default                       |
+|---------------------|-------------------------------|
+| `NEO4J_URI`         | `bolt://localhost:7687`       |
+| `NEO4J_USER`        | `neo4j`                       |
+| `NEO4J_PASSWORD`    | `koby1234`                    |
+| `ANTHROPIC_MODEL`   | `claude-haiku-4-5-20251001`   |
+| `ANTHROPIC_API_KEY` | *(required)*                  |
+| `RAG_BACKEND_URL`   | `http://localhost:8000`       |
+
+---
+
+## Layout
 
 ```
 shimon/
-├── pyproject.toml                 # one source of truth (deps + entry points)
 ├── README.md
-├── .env.example
-├── docker-compose.yml             # Neo4j + APOC
-├── data/                          # generated CSVs (gitignored)
-└── src/banking_rag/               # the package
-    ├── config.py                  # typed Settings (env vars in)
-    ├── data/generator.py          # synthetic CSV generator
-    ├── db/                        # Neo4j loader + Cypher constants
-    │   ├── cypher.py
-    │   └── loader.py
-    ├── rag/                       # the chain
-    │   ├── prompts.py             # CYPHER_GEN_PROMPT, CYPHER_QA_PROMPT
-    │   ├── guardrails.py          # ReadOnlyNeo4jGraph
-    │   ├── memory.py              # with_history
-    │   ├── serialization.py       # jsonable, to_copy_paste
-    │   └── chain.py               # build_chain, answer
-    ├── api/                       # FastAPI app
-    │   ├── app.py                 # FastAPI instance + lifespan
-    │   ├── routes.py              # /healthz, /ask
-    │   ├── schemas.py             # AskRequest, AskResponse
-    │   ├── auth.py                # JWT verification + mint CLI
-    │   ├── logging_setup.py       # JSON formatter for Splunk
-    │   └── middleware.py          # per-request structured logging
-    └── ui/chatbot.py              # Streamlit UI
+├── docker-compose.yml           Neo4j 5 + APOC plugin
+├── .env                         ANTHROPIC_API_KEY (gitignored)
+├── 1_generate_data/             generate_data.py + requirements.txt
+├── 2_load_to_neo4j/             load_to_neo4j.py + requirements.txt
+├── 3_rag/                       rag.py + api.py + requirements.txt
+├── 4_chatbot/                   chatbot.py + requirements.txt
+└── data/                        generated CSVs (gitignored)
 ```
 
----
-
-## Quick start
-
-```bash
-# 1. Install (editable) — pulls in all deps from pyproject.toml
-python -m venv .venv && source .venv/bin/activate
-pip install -e .
-
-# 2. Copy .env and fill in ANTHROPIC_API_KEY + JWT_SECRET
-cp .env.example .env
-
-# 3. Start Neo4j
-docker compose up -d
-
-# 4. Generate the synthetic dataset
-banking-rag-generate-data
-
-# 5. Load it into Neo4j
-banking-rag-load-neo4j
-
-# 6. Run the API (in one terminal)
-uvicorn banking_rag.api.app:app --reload --port 8000
-
-# 7. Run the UI (in another terminal)
-streamlit run src/banking_rag/ui/chatbot.py
-```
-
-Open the chatbot at http://localhost:8501.
-Swagger at http://localhost:8000/docs.
-
----
-
-## Authentication — JWT
-
-All `/ask` calls require a `Bearer` token. The mechanism is
-[`fastapi.security.HTTPBearer`](https://fastapi.tiangolo.com/reference/security/?h=httpbearer#fastapi.security.HTTPBearer)
-+ PyJWT (`HS256`).
-
-**Mint a token for curl:**
-```bash
-TOKEN=$(banking-rag-mint-jwt --subject demo)
-curl -X POST http://localhost:8000/ask \
-  -H "Authorization: Bearer $TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"question": "How many customers do we have?"}'
-```
-
-**Streamlit** mints its own token at startup using the shared `JWT_SECRET`.
-
-**For demos without a token**, set `JWT_VERIFY=false` in `.env`. The endpoint
-still requires *some* token but skips the signature check (so a bare
-`Authorization: Bearer demo` works).
-
-`/healthz` is unauthenticated — it's the liveness probe for load balancers.
-
----
-
-## Logging — JSON for Splunk
-
-Every log line is one JSON object on stdout. Each HTTP request emits:
-
-```json
-{
-  "ts":          "2026-05-14T10:30:00.123Z",
-  "level":       "INFO",
-  "logger":      "banking_rag.api.request",
-  "msg":         "request.completed",
-  "request_id":  "8c2d…",
-  "method":      "POST",
-  "path":        "/ask",
-  "status_code": 200,
-  "latency_ms":  1834,
-  "app":         "banking-graph-rag",
-  "env":         "dev"
-}
-```
-
-`/ask` adds a richer `ask.completed` event with `user_id` (from the JWT),
-`question_hash`, `cypher_length`, `rows_returned`, `guardrail_status`, and
-`latency_ms`.
-
-Point Splunk's UF at stdout (or pipe to a file). `sourcetype=_json` and you're
-done.
-
-Tune verbosity via `LOG_LEVEL=INFO|DEBUG|WARNING|ERROR` in `.env`.
-
----
-
-## Tests
-
-```bash
-pip install -e ".[dev]"
-pytest                 # placeholder — golden-set harness lives in V2
-ruff check src/        # lint
-```
-
----
-
-## V2 — designed, not yet built
-
-- **Hybrid retrieval** — vector layer for fuzzy entity resolution
-  (`"sara"` → `"Sarah Rivera"` before Cypher generation).
-- **Eval harness** — golden set of ~50 questions, row-equivalence checks +
-  LLM-as-judge for NL answer quality, gated in CI.
-- **Structured outputs** — move LLM #1 from prompt-only to Anthropic's
-  tool-use API. Hard-typed Cypher, no parsing.
-- **Audit log** — every `(question, cypher, rows, user_id)` retained for the
-  regulator's window. The `cypher_copy_paste` field is the audit trail.
+Stack: Python 3.14, Neo4j 5 + APOC, LangChain (`langchain-neo4j`, `langchain-anthropic`), Anthropic Claude, FastAPI + Uvicorn + Pydantic, Streamlit.
